@@ -1,0 +1,242 @@
+name: Hamilton Commerce Deployment
+
+# Manual trigger only — run from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to deploy'
+        required: false
+        default: 'main'
+        type: string
+
+env:
+  REPO_DIR: ${{ vars.BASE_DIR }}/commerce-repo/
+  HYBRIS_DIR: ${{ vars.BASE_DIR }}/CCL2211J2100U/hybris
+
+jobs:
+  deploy-commerce-code:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm SSH connection
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          script: |
+            set -euo pipefail
+            echo "SSH connection established."
+            echo "Connected as: $(whoami)"
+            echo "Host: $(hostname)"
+            echo "Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+      - name: Check prerequisites
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR,HYBRIS_DIR
+          script: |
+            set -euo pipefail
+
+            BIN_DIR="$HYBRIS_DIR/bin"
+            PLATFORM_DIR="$HYBRIS_DIR/bin/platform"
+            CONFIG_DIR="$HYBRIS_DIR/config"
+
+            command -v git >/dev/null || { echo "git not found"; exit 1; }
+            command -v java >/dev/null || { echo "java not found"; exit 1; }
+
+            # Platform requires Java 21 (see repo root README prerequisites)
+            JAVA_VERSION=$(java -version 2>&1 | head -1 | grep -oE '"[0-9]+' | tr -d '"')
+            if [ "$JAVA_VERSION" != "21" ]; then
+              echo "Java 21 required, found: $(java -version 2>&1 | head -1)"
+              exit 1
+            fi
+            echo "Java version OK: $(java -version 2>&1 | head -1)"
+
+            [ -d "$BIN_DIR" ] || { echo "BIN_DIR not found: $BIN_DIR"; exit 1; }
+            [ -d "$PLATFORM_DIR" ] || { echo "PLATFORM_DIR not found: $PLATFORM_DIR"; exit 1; }
+            [ -d "$CONFIG_DIR" ] || { echo "CONFIG_DIR not found: $CONFIG_DIR"; exit 1; }
+
+            # Fail fast if the requested branch doesn't exist — before anything (including
+            # the running server) gets touched.
+            GIT_BRANCH="${{ inputs.branch }}"
+            GIT_URL="https://${{ vars.HAMILTON_GIT_USERNAME }}:${{ secrets.HAMILTON_GIT_TOKEN }}@github.com/knackaiorg/hamilton.git"
+            git ls-remote --exit-code --heads "$GIT_URL" "$GIT_BRANCH" >/dev/null || {
+              echo "Branch not found on remote: $GIT_BRANCH"
+              exit 1
+            }
+            echo "Branch exists on remote: $GIT_BRANCH"
+
+      - name: Stop existing server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: HYBRIS_DIR
+          script: |
+            set -euo pipefail
+            PLATFORM_DIR="$HYBRIS_DIR/bin/platform"
+
+            echo "Stopping hybris server..."
+            (cd "$PLATFORM_DIR" && ./hybrisserver.sh stop) || echo "hybris server was not running"
+
+            echo "Stopping hybris server at legacy KNACK-COE location..."
+            (cd /home/ec2-user/KNACK-COE/CCL2211J2100U/hybris/bin/platform && ./hybrisserver.sh stop) || echo "hybris server was not running at KNACK-COE location"
+
+      - name: Git pull latest code
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR
+          script: |
+            set -euo pipefail
+
+            GIT_BRANCH="${{ inputs.branch }}"
+            GIT_URL="https://${{ vars.HAMILTON_GIT_USERNAME }}:${{ secrets.HAMILTON_GIT_TOKEN }}@github.com/knackaiorg/hamilton.git"
+
+            echo "Cloning fresh code from branch: $GIT_BRANCH"
+            rm -rf "$REPO_DIR"
+            mkdir -p "$REPO_DIR"
+            git clone --branch "$GIT_BRANCH" --depth 1 --filter=blob:none --sparse "$GIT_URL" "$REPO_DIR"
+            cd "$REPO_DIR"
+            git sparse-checkout set core-customize
+
+      - name: Copy code and config to platform
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR,HYBRIS_DIR
+          script: |
+            set -euo pipefail
+
+            BIN_DIR="$HYBRIS_DIR/bin"
+            CONFIG_DIR="$HYBRIS_DIR/config"
+
+            echo "Removing existing custom code and config from platform..."
+            rm -rf "$BIN_DIR/custom"
+            rm -f "$CONFIG_DIR/localextensions.xml"
+            rm -f "$CONFIG_DIR/local.properties"
+
+            echo "Copying fresh code from repo into platform..."
+            cp -r "$REPO_DIR/core-customize/hybris/bin/custom" "$BIN_DIR/custom"
+            cp "$REPO_DIR/core-customize/hybris/config/localextensions.xml" "$CONFIG_DIR/localextensions.xml"
+            cp "$REPO_DIR/core-customize/hybris/config/local-dev.properties" "$CONFIG_DIR/local.properties"
+
+            echo "Copy complete."
+
+      - name: Build server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          command_timeout: 30m
+          envs: HYBRIS_DIR
+          script: |
+            set -euo pipefail
+            PLATFORM_DIR="$HYBRIS_DIR/bin/platform"
+
+            echo "Building backend..."
+            cd "$PLATFORM_DIR"
+
+            set +u
+            . ./setantenv.sh
+            set -u
+
+            if ant clean all | tee /tmp/ant-build.log; then
+              BUILD_TIME=$(grep "Total time:" /tmp/ant-build.log || echo "Total time: unknown")
+              if grep -q "BUILD SUCCESSFUL" /tmp/ant-build.log; then
+                echo "Build SUCCESS — $BUILD_TIME"
+              else
+                echo "Build FAILED — ant exited 0 but 'BUILD SUCCESSFUL' not found in output ($BUILD_TIME)"
+                exit 1
+              fi
+            else
+              BUILD_TIME=$(grep "Total time:" /tmp/ant-build.log || echo "Total time: unknown")
+              echo "Build FAILED — ant exited with an error ($BUILD_TIME)"
+              exit 1
+            fi
+
+      - name: Start server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          command_timeout: 20m
+          envs: HYBRIS_DIR
+          script: |
+            set -euo pipefail
+            PLATFORM_DIR="$HYBRIS_DIR/bin/platform"
+            LOG_DIR="$HYBRIS_DIR/log/tomcat"
+            CONSOLE_LOG="$LOG_DIR/console-$(date -u '+%Y%m%d').log"
+
+            # hybris writes today's console log to a fixed, date-based filename. If it
+            # already exists (an earlier restart today), rename it out of the way first so
+            # this startup begins writing a clean file instead of appending to the old one.
+            if [ -f "$CONSOLE_LOG" ]; then
+              PREV_LOG="$LOG_DIR/console-$(date -u '+%Y%m%d-%H%M%S')-previous.log"
+              mv "$CONSOLE_LOG" "$PREV_LOG"
+              echo "Renamed previous console log to $PREV_LOG"
+            fi
+
+            echo "Starting backend..."
+            cd "$PLATFORM_DIR"
+
+            if ./hybrisserver.sh start; then
+              echo "hybrisserver.sh start command completed"
+            else
+              echo "Start FAILED — hybrisserver.sh start exited with an error"
+              exit 1
+            fi
+
+            # hybrisserver.sh returns as soon as Tomcat is launched in the background —
+            # it doesn't mean the server has finished booting yet. Poll until it actually
+            # responds, up to 10 minutes.
+            echo "Waiting for server to become ready..."
+            READY=false
+            for i in $(seq 1 10); do
+              STATUS=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost:9002/hac/ || true)
+              if [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ] || [ "$STATUS" = "401" ]; then
+                READY=true
+                break
+              fi
+              echo "Not ready yet (status: $STATUS), retrying in 60s... ($i/10)"
+              sleep 60
+            done
+
+            if [ "$READY" = true ]; then
+              echo "Server START SUCCESS — responding on port 9002"
+            else
+              echo "Server START FAILED — did not respond within 10 minutes"
+              exit 1
+            fi
+
+            # Tomcat logs its own startup duration once fully booted — surface it.
+            if [ -f "$CONSOLE_LOG" ]; then
+              STARTUP_LINE=$(grep "Server startup in" "$CONSOLE_LOG" | tail -1 || echo "")
+              if [ -n "$STARTUP_LINE" ]; then
+                echo "$STARTUP_LINE"
+              else
+                echo "Server startup time not found in console log yet"
+              fi
+            else
+              echo "Console log not found at $CONSOLE_LOG — cannot report startup time"
+            fi
+
+            echo "Backend deploy complete."

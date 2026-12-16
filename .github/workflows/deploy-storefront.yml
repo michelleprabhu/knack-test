@@ -1,0 +1,169 @@
+name: Hamilton Storefront Deployment
+
+# Manual trigger only — run from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to deploy'
+        required: false
+        default: 'main'
+        type: string
+
+env:
+  REPO_DIR: ${{ vars.BASE_DIR }}/storefront-repo/
+  STOREFRONT_DIR: ${{ vars.BASE_DIR }}/Storefront/
+
+jobs:
+  deploy-storefront-code:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm SSH connection
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          script: |
+            set -euo pipefail
+            echo "SSH connection established."
+            echo "Connected as: $(whoami)"
+            echo "Host: $(hostname)"
+            echo "Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+      - name: Check prerequisites
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR,STOREFRONT_DIR
+          script: |
+            set -euo pipefail
+
+            command -v git >/dev/null || { echo "git not found"; exit 1; }
+            command -v npm >/dev/null || { echo "npm not found"; exit 1; }
+            command -v pm2 >/dev/null || npm install -g pm2
+
+            mkdir -p "$STOREFRONT_DIR"
+
+            # Fail fast if the requested branch doesn't exist — before anything (including
+            # the running server) gets touched.
+            GIT_BRANCH="${{ inputs.branch }}"
+            GIT_URL="https://${{ vars.HAMILTON_GIT_USERNAME }}:${{ secrets.HAMILTON_GIT_TOKEN }}@github.com/knackaiorg/hamilton.git"
+            git ls-remote --exit-code --heads "$GIT_URL" "$GIT_BRANCH" >/dev/null || {
+              echo "Branch not found on remote: $GIT_BRANCH"
+              exit 1
+            }
+            echo "Branch exists on remote: $GIT_BRANCH"
+
+      - name: Stop existing server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          script: |
+            set -euo pipefail
+            echo "Stopping storefront..."
+            pm2 delete storefront || echo "Storefront was not running"
+
+      - name: Git pull latest code
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR
+          script: |
+            set -euo pipefail
+
+            GIT_BRANCH="${{ inputs.branch }}"
+            GIT_URL="https://${{ vars.HAMILTON_GIT_USERNAME }}:${{ secrets.HAMILTON_GIT_TOKEN }}@github.com/knackaiorg/hamilton.git"
+
+            echo "Cloning fresh code from branch: $GIT_BRANCH"
+            rm -rf "$REPO_DIR"
+            mkdir -p "$REPO_DIR"
+            git clone --branch "$GIT_BRANCH" --depth 1 --filter=blob:none --sparse "$GIT_URL" "$REPO_DIR"
+            cd "$REPO_DIR"
+            git sparse-checkout set js-storefront
+
+      - name: Copy code to storefront
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          envs: REPO_DIR,STOREFRONT_DIR
+          script: |
+            set -euo pipefail
+
+            echo "Removing existing storefront code..."
+            rm -rf "$STOREFRONT_DIR/js-storefront"
+
+            echo "Copying fresh code from repo into storefront..."
+            cp -r "$REPO_DIR/js-storefront" "$STOREFRONT_DIR/js-storefront"
+
+            echo "Copy complete."
+
+      - name: Build and start storefront
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ vars.HAMILTON_HOST_IP }}
+          username: ${{ vars.HAMILTON_HOST_USER }}
+          key: ${{ secrets.HAMILTON_SSH_KEY }}
+          port: ${{ vars.HAMILTON_HOST_PORT }}
+          # Default command_timeout (10m) can be tight once npm install plus the readiness
+          # polling loop below are both counted against it.
+          command_timeout: 15m
+          envs: STOREFRONT_DIR
+          script: |
+            set -euo pipefail
+            cd "$STOREFRONT_DIR/js-storefront"
+
+            if npm install; then
+              echo "npm install SUCCESS"
+            else
+              echo "npm install FAILED"
+              exit 1
+            fi
+
+            # Plain `npm start` (ng serve with no flags) binds to localhost only, so it's
+            # unreachable from outside the server even though it works fine from a curl run
+            # on the server itself (exactly what our own health check below does — it can't
+            # tell the difference). These flags are required for real public access:
+            #   --host 0.0.0.0        bind to all network interfaces, not just loopback
+            #   --disable-host-check  Angular otherwise rejects requests whose Host header
+            #                         isn't localhost, which would block the public hostname
+            #   --live-reload=false   no reload websocket needed for a background process
+            pm2 start npx --name storefront -- ng serve --host 0.0.0.0 --port 4200 --disable-host-check --live-reload=false
+            pm2 save
+
+            # pm2 returns as soon as the process is launched — it doesn't mean ng serve
+            # has finished compiling and is actually responding yet. Poll until it does,
+            # up to 5 minutes.
+            echo "Waiting for storefront to become ready..."
+            READY=false
+            for i in $(seq 1 30); do
+              STATUS=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost:4200/ || true)
+              if [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ] || [ "$STATUS" = "401" ]; then
+                READY=true
+                break
+              fi
+              echo "Not ready yet (status: $STATUS), retrying in 10s... ($i/30)"
+              sleep 10
+            done
+
+            if [ "$READY" = true ]; then
+              echo "Storefront START SUCCESS — responding on port 4200"
+            else
+              echo "Storefront START FAILED — did not respond within 5 minutes"
+              exit 1
+            fi
+
+            echo "Frontend deploy complete."
